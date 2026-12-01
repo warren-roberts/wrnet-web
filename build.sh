@@ -7,9 +7,9 @@
 
 main() {
 
-  DART_SASS_VERSION=1.93.2
-  GO_VERSION=1.26.5
-  HUGO_VERSION=0.164.0
+  DART_SASS_VERSION=1.108.2
+  GO_VERSION=1.26.11
+  HUGO_VERSION=0.171.0
 
   export TZ=Europe/Oslo
   mkdir -p "${HOME}/.local"

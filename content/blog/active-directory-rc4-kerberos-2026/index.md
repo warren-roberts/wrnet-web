@@ -1,116 +1,88 @@
 +++
 date = '2026-11-30'
 draft = false
-title = 'Active Directory after the July 2026 RC4 update'
-summary = 'The July 2026 update made the new Kerberos default permanent. This guide shows how to find and remove RC4 use.'
+title = 'Active Directory recent RC4 updates'
+summary = 'The July 2026 update changed the Kerberos service ticket default. Here is what that means for Server 2022 and 2025 DCs and how to find the RC4 that remains.'
 categories = ['Active Directory', 'Security']
 tags = ['kerberos', 'rc4', 'aes', 'service-accounts', 'splunk']
 +++
 
-The July 2026 Windows update made the new Kerberos default permanent. When a service account has no encryption setting, the Key Distribution Center (KDC) uses its default. The Windows default now permits only Advanced Encryption Standard (AES) for those service tickets. [Microsoft Support KB5073381](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc)
+Imagine you patch your Windows Server 2022 domain controllers, and the next morning an old file share stops authenticating. You open Splunk to see what changed and find that the same domain is still issuing RC4 tickets. Both things can happen after the July 2026 update. One service may have relied on the old default, while another still has an explicit setting that allows RC4.
 
-A KDC that permits RC4 can still issue RC4 tickets in two cases. The service account can explicitly permit RC4. Or the account can use a KDC default that an administrator set to permit RC4.
+The problem Microsoft is addressing is Kerberoasting. Active Directory issues Kerberos service tickets so clients can authenticate to services such as file shares and databases. Part of each ticket is encrypted with a key tied to the service account. RC4 makes it much cheaper to guess a weak service account password from that ticket offline. The catch is that some older clients and services still depend on RC4, and a service that otherwise supports AES may have an old password or a keytab that contains only RC4 keys. [Microsoft Learn on detecting and remediating RC4](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos) · [Microsoft Security Blog on Kerberoasting](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/)
+
+April switched the built-in service ticket default to AES. July removed the switch that let admins return to audit mode. Per-account exceptions and explicitly configured defaults can still permit RC4 where the Key Distribution Center (KDC) allows it. That applies to patched Windows Server 2022 domain controllers as well as Server 2025. The two versions differ in how they handle the separate ticket a client needs before it can request a service ticket. [Microsoft Support KB5073381](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc)
 
 ## What changed in January, April, and July
 
-| 2026 update | Change on a Windows domain controller (DC) |
+| 2026 update | What changes on a Windows domain controller |
 | --- | --- |
-| January 13 | Microsoft added KDC audit events and the temporary `RC4DefaultDisablementPhase` setting. Administrators could use the setting to start enforcement early. |
-| April 14 | Microsoft made enforcement the default. The built-in value of `DefaultDomainSupportedEncTypes` changed to `0x18`. This value permits AES128 and AES256 with SHA-1. Administrators could still return to audit mode temporarily. |
-| July 14 | The KDC stopped using `RC4DefaultDisablementPhase`. The KDC still uses explicit account and registry values within the limits of its Kerberos policy. |
+| January 13 | Adds KDC audit events and the temporary `RC4DefaultDisablementPhase` control. Administrators can opt into enforcement ahead of the default change. |
+| April 14 | Enforcement becomes the default. For service accounts that inherit the KDC fallback, the built-in `DefaultDomainSupportedEncTypes` value becomes `0x18` (AES128 and AES256 with SHA-1). Administrators can temporarily return to audit mode. |
+| July 14 | The KDC stops honoring `RC4DefaultDisablementPhase`. Explicit account settings and an explicitly configured `DefaultDomainSupportedEncTypes` still matter, subject to the encryption types the KDC permits. |
 
-In November 2022, Microsoft made AES the default for **session keys** when an account had no encryption setting. The 2026 update changes the default for **service tickets**. A service ticket can use RC4 at the same time that its session key uses AES. [Microsoft Support KB5021131](https://support.microsoft.com/en-us/topic/kb5021131-how-to-manage-the-kerberos-protocol-changes-related-to-cve-2022-37966-fd837ac3-cdec-4e76-a6ec-86e67501407d) · [July Windows release health announcement](https://learn.microsoft.com/en-us/windows/release-health/windows-message-center)
+The November 2022 changes already made AES the default for session keys where encryption types were unspecified. The 2026 change addresses the assumed encryption types for **service tickets**. That history explains why an environment could show AES session keys for years and still have RC4 service tickets to clean up. [Microsoft Support KB5021131](https://support.microsoft.com/en-us/topic/kb5021131-how-to-manage-the-kerberos-protocol-changes-related-to-cve-2022-37966-fd837ac3-cdec-4e76-a6ec-86e67501407d) · [July Windows release health announcement](https://learn.microsoft.com/en-us/windows/release-health/windows-message-center)
 
-### Kerberos settings to check
+I would check three settings before touching an account.
 
-1. Read `msDS-SupportedEncryptionTypes` on the target Active Directory (AD) object. If the value is empty or zero, check the KDC default. The account bitmask `0x18` (decimal 24) permits AES128 and AES256. The service also needs AES keys and software that can use them.
-2. Read `DefaultDomainSupportedEncTypes` in `HKLM\SYSTEM\CurrentControlSet\Services\Kdc` on each DC. Compare the values. If a DC has an explicit setting that permits RC4, check for `Kdcsvc` event 205 in its System log.
-3. Check **Network security: Configure encryption types allowed for Kerberos** on each DC. This policy controls which types the KDC can use. An exception on a service account requires a KDC that permits RC4. It also requires compatible settings and keys on the client and service. [Microsoft rollout guide](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/how-to-manage-rc4-hardening-%E2%80%93-definitive-guide/4515923) · [Windows Server Blog](https://www.microsoft.com/en-us/windows-server/blog/2025/12/03/beyond-rc4-for-windows-authentication/)
+- **The target AD object's `msDS-SupportedEncryptionTypes`** declares what the service supports. A blank attribute or zero generally sends the KDC to its fallback. An explicit `0x18` (decimal 24) declares AES128 and AES256 for an account that has the keys and an application that can use them.
+- **`DefaultDomainSupportedEncTypes`** is a KDC registry setting on each DC, under `HKLM\SYSTEM\CurrentControlSet\Services\Kdc`. It determines the assumed types for accounts that inherit the fallback. A stale RC4-inclusive override can survive July. Compare the effective setting across the DC fleet and look for `Kdcsvc` event 205 in the System log.
+- **`Network security: Configure encryption types allowed for Kerberos`** sets what the Windows machine permits. On a DC it is the control to evaluate for blocking RC4 across the domain. An account-level exception still depends on the KDC allowing RC4 and on both sides having compatible keys and settings. [Microsoft rollout guide](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/how-to-manage-rc4-hardening-%E2%80%93-definitive-guide/4515923) · [Windows Server Blog](https://www.microsoft.com/en-us/windows-server/blog/2025/12/03/beyond-rc4-for-windows-authentication/)
 
-The value `0x18` has different meanings in AD and in event logs.
+The event log and AD use different numbers. In an account bitmask, `0x18` means AES128 plus AES256. In a **ticket encryption type** field, `0x18` means legacy export-strength RC4, `0x17` means RC4-HMAC, and `0x11` and `0x12` mean AES128 and AES256 with SHA-1. The same number answers a different question depending on the field. [Microsoft Learn encryption tables](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos)
 
-| Field | Value | Meaning |
+## Windows Server 2022 and 2025 domain controllers
+
+On either version, a client first gets a **ticket-granting ticket (TGT)** and uses it to ask the KDC for a **service ticket**. The July update changes the default for the second step. If your DCs still run Server 2022, you get that service ticket change through the cumulative updates. Moving to Server 2025 changes what the KDC can issue in the first step as well. [Microsoft Support KB5073381](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc) · [What's new in Windows Server 2025](https://learn.microsoft.com/en-us/windows-server/get-started/whats-new-windows-server-2025)
+
+| What to check | Windows Server 2022 DCs | Windows Server 2025 DCs |
 | --- | --- | --- |
-| AD account bitmask | `0x18` | AES128 and AES256 |
-| Ticket encryption type | `0x18` | RC4-HMAC-EXP, the export version of RC4 |
-| Ticket encryption type | `0x17` | RC4-HMAC |
-| Ticket encryption type | `0x11` | AES128 with SHA-1 |
-| Ticket encryption type | `0x12` | AES256 with SHA-1 |
+| Default for service tickets after July | AES128 and AES256 with SHA-1 for services that use the built-in fallback. Explicit settings can still allow RC4 if the KDC permits it. | Same service ticket default and exception behavior. |
+| Encryption of the TGT itself | The KDC can still issue an RC4-encrypted TGT when the configuration permits it. Check the domain's `krbtgt` keys if you see one. | The KDC does not issue RC4-encrypted TGTs. A client with an AES TGT can still request an RC4 service ticket where policy permits it. |
+| Supported types in the event | The processed field can show DES and RC4 for compatibility even when the raw AD value or issued ticket says something different. | Microsoft documents a different display for the processed field, with AES-SHA1 and stronger types. Use the issued ticket field to confirm what happened on either version. |
 
-[Microsoft Learn encryption tables](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos)
+If you run a mixed fleet, check **which DC logged the exchange** before comparing results from two clients or sites. In current event 4768 records, `TicketEncryptionType` describes the TGT itself and `SessionKeyEncryptionType` describes the key inside it. A row with an AES ticket and an RC4 session key tells you where to look next. Also check the event version when searching historical logs. Before the January 2025 logging update, 4768's ticket field could report the **session key** type. For service tickets, use event 4769. [Microsoft Learn RC4 guidance](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos) · [Microsoft's Kerberos event field walkthrough](https://techcommunity.microsoft.com/blog/coreinfrastructureandsecurityblog/active-directory-hardening-series---part-4-%E2%80%93-enforcing-aes-for-kerberos/4114965/) · [Event 4768 reference](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4768)
 
-### Ticket-granting tickets on Windows Server 2025
+That distinction matters when you plan a DC upgrade. An older NAS that needs an RC4 **service ticket** may still work with an explicit exception when an AES-capable Windows client connects to it. A device that needs RC4 to get its own **TGT** can fail when it contacts a Server 2025 KDC. A service account exception cannot restore RC4 TGT issuance on that DC. Microsoft calls out Windows XP and Server 2003 as examples where per-account settings may be insufficient. Test the device in both roles if it both accepts and initiates Kerberos connections. [Microsoft Learn on RC4 limits](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#limit-or-disable-rc4-usage) · [Microsoft rollout guide](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/how-to-manage-rc4-hardening-%E2%80%93-definitive-guide/4515923)
 
-Windows Server 2025 DCs issue ticket-granting tickets (TGTs) with encryption types other than RC4. A client that can get a TGT with AES can still request an RC4 service ticket if policy permits it.
+## What makes an account legacy?
 
-A device that needs RC4 for its own TGT has a different problem. Microsoft gives Windows Server 2003 and Windows XP as examples where an account exception can be insufficient. A device that needs a DC default with RC4 is a candidate for isolation or replacement. [Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#limit-or-disable-rc4-usage) · [Microsoft rollout guide](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/how-to-manage-rc4-hardening-%E2%80%93-definitive-guide/4515923)
+I use *legacy dependency* for a client, service, appliance, or integration that still fails after it has current AES keys, supported software, and a correctly configured authentication path. A long-lived service account may be running a current application and simply have an old password or a blank encryption attribute. Conversely, an account provisioned yesterday can back a service with an RC4-only keytab. The creation date, password age, and presence of an SPN are useful inventory signals. A fresh Kerberos exchange tells you what the application can use.
 
-## Legacy devices and accounts with old passwords
-
-An old account can support a current application. It can have an old password or an empty encryption setting. A new account can support a service that has an RC4-only keytab. The account creation date, password age, and service principal name (SPN) help identify accounts to test.
-
-A client, service, appliance, or integration has a legacy dependency if it still requires RC4 after you check its software, settings, and keys. A fresh Kerberos exchange shows what the application can use.
-
-### Checks for each symptom
-
-| Symptom | Checks |
+| What you observe | What to check next |
 | --- | --- |
-| The DC event shows that the service has no AES keys. | Check `pwdLastSet`. Change the password on a writable DC that supports AES. Wait for replication. Get a fresh ticket. |
-| The service has AES keys, but event 4769 shows an RC4 ticket. | Check the AD account attribute. Check the KDC default on the DC that issued the ticket. Check the encryption types that the client advertised. |
-| Event 4769 shows an AES ticket, but the application rejects it. | Check the keytab or key store on each service node. Check the key version number (KVNO). Check the principal name and SPN. Read the application logs. |
-| The client advertises only RC4. | Check the client policy. Check the Kerberos library, configuration, and runtime. Check which encryption types the vendor supports. |
+| The service has no AES keys in the DC's event | Check `pwdLastSet`, coordinate a password change on a writable AES-capable DC, allow replication, and get a fresh ticket. |
+| The service has AES keys, but event 4769 shows a successful RC4 ticket | Check the raw account attribute, the issuing DC's fallback, and the client’s advertised types. A stored AES key says the DC has the material. The event says what it used. |
+| Event 4769 shows a successful AES ticket, but the app rejects it | Check the service's keytab or appliance key store, key version (KVNO), principal and SPN, and the credential mounted on each node. Check the target application's logs. The KDC issued a ticket, and the service still has to decrypt it. |
+| The client advertises only RC4 | Check the client's effective policy, Kerberos library and config, runtime, and vendor support. Changing the target service password alone cannot add AES support to the client. |
 
-The KDC can have AES keys and issue an AES ticket to a service with an RC4-only keytab. The DC can record success when it issues the ticket. The service can then reject the ticket. A test transaction through the service and its aliases can show this problem. [Microsoft Support KB5073381](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc) · [Microsoft Learn on Linux accounts and AES tickets](https://learn.microsoft.com/en-us/troubleshoot/windows-server/identity/linux-accounts-cannot-get-aes-tickets)
+Microsoft calls out third-party services with RC4-only keytabs as a particular testing gap. The KDC can have AES keys, issue an AES ticket, and report success even though the application rejects the ticket. That is why I want a real transaction against the service and its aliases as well as the DC logs. [Microsoft Support KB5073381](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc) · [Microsoft Learn on Linux accounts and AES tickets](https://learn.microsoft.com/en-us/troubleshoot/windows-server/identity/linux-accounts-cannot-get-aes-tickets)
 
 ### When two password changes matter
 
-Some accounts still have passwords from before their domain could generate AES keys. One password change on a DC that supports AES generates AES keys for the new password. The AES settings in Active Directory Users and Computers set the permitted types. A password change supplies the keys. [Microsoft Learn on accounts missing AES keys](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#a-user-account-is-using-rc4-because-it-doesnt-have-aes-sha1-keys)
+For an account whose password was last set before AD could generate AES keys, **one successful password change generates AES keys for the new current password**. Checking the AES boxes in AD Users and Computers changes the declared encryption types. It does not generate keys. If you only need the account to start working with AES, verify current keys and test with a fresh ticket after the first change. [Microsoft Learn on accounts missing AES keys](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#a-user-account-is-using-rc4-because-it-doesnt-have-aes-sha1-keys)
 
-1. Change the account password.
-2. Wait for replication.
-3. Make sure that the DC has the current AES keys.
-4. Test the application with a fresh AES ticket.
+There is a reason to plan **two distinct rotations** when a change calls for replacing both the current and immediately previous credential generations. After the first rotation, the old password is the immediate predecessor. After the second, the immediate predecessor is the first AES-capable password. That is a different objective from creating the first AES key. The Windows protocol specification also describes optional older key records, so two rotations should never be used as evidence that all historical material has been purged or that RC4 is disabled. Use newly generated secrets, verify replication between changes, and coordinate every consumer. For a keytab-backed service, that means issuing and distributing the correct keytab at each required cutover, including standby nodes, and checking that the running process has loaded it. [Microsoft Open Specifications on Kerberos stored credentials](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/08cb3ca7-954b-45e3-902e-77512fe3ba8e)
 
-Two password changes can replace both the current password and the immediately previous password. After the first change, the previous password is still the old one. After the second change, the first new password is the previous one. AD can also store older key records. Two rotations alone cannot prove that AD has removed all older key material or that Kerberos has stopped using RC4. [Microsoft Open Specifications on Kerberos stored credentials](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/08cb3ca7-954b-45e3-902e-77512fe3ba8e)
+`krbtgt` has its own documented two-reset procedure. Microsoft’s forest recovery instructions describe how to displace the two passwords retained for this account and specify a 10-hour wait with the default maximum ticket lifetimes. If those lifetimes are customized, the interval must exceed the configured maximum. Verify replication before the second reset, and plan this as a domain change. An RC4 **TGT** on an older DC is a reason to inspect `krbtgt` and the domain’s ticket behavior. It is a poor reason to reset every user in the results. [Microsoft's `krbtgt` reset procedure](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-reset-the-krbtgt-password) · [Event 4768 reference](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4768)
 
-If you need two password changes, use a different new secret for each change. Make sure that AD replication completes between changes. Update each service that uses the credential. If a service uses a keytab, install the correct keytab on each active and standby node at each cutover. Make sure that each service process loads the new keytab.
+## Where to look for RC4
 
-The `krbtgt` account has a separate two-reset procedure. Microsoft gives a wait time of 10 hours for the default maximum ticket lifetimes. If the lifetimes differ from the defaults, the wait must be longer than the configured maximum. [Microsoft's `krbtgt` reset procedure](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/forest-recovery-guide/ad-forest-recovery-reset-the-krbtgt-password) · [Event 4768 reference](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4768)
+Collect both **Security** and **System** events from every DC that can handle production authentication, including branch DCs and RODCs. Enable the Advanced Audit Policy subcategories **Kerberos Authentication Service** and **Kerberos Service Ticket Operations** as appropriate for your collection policy, and account for the volume. Look back far enough to catch periodic jobs, batch processing, and recovery tests.
 
-Use the Microsoft procedure to plan a `krbtgt` reset as a domain change. Make sure that the first reset replicates before you do the second reset. If an older DC issues an RC4 TGT, check `krbtgt` and the encryption types in the TGT exchange.
-
-## Find RC4 events
-
-1. Collect **Security** and **System** events from all DCs that handle production authentication. Include branch DCs and read-only domain controllers (RODCs).
-2. Enable **Kerberos Authentication Service** audit events as specified in your collection policy.
-3. Enable **Kerberos Service Ticket Operations** audit events as specified in your collection policy.
-4. Make sure that the collectors can store the volume of events.
-5. Select a time range that includes scheduled jobs, batch jobs, and recovery tests.
-
-| Event | What to check |
+| Event | What to read |
 | --- | --- |
-| Security **4769** | Check the service, its security identifier (SID), the requester, the client IP address, and the status. Check the ticket encryption type and the session key encryption type separately. For issued RC4 tickets, start with successful events with `TicketEncryptionType=0x17`. Include `0x18` if your network can still issue export RC4 tickets. |
-| Security **4768** | Check the encryption types for the TGT, session key, and pre-authentication. Use the account fields to identify the requester. Use the service fields to check `krbtgt`. Older event versions omit some fields. |
-| System **201–209** from `Kdcsvc` | Event 205 shows an explicit KDC default that permits weak encryption. Event 208 shows an RC4-only client request under an AES-only setting. Event 209 shows missing AES keys on the target service under AES-only enforcement. The range also includes events from the earlier audit phase. |
+| Security **4769** | Follow the target service and its SID, requester, client IP, status, ticket encryption, and session key encryption. Start with successful `TicketEncryptionType=0x17` when inventorying RC4 service tickets. Include `0x18` for old export RC4 on networks that can still produce it. |
+| Security **4768** | For the AS exchange, read the TGT, session key, and pre-authentication types independently where available. Use the account fields to investigate the requester and the service fields to investigate `krbtgt`. Check the event version before you interpret historical data. |
+| System **201–209** from `Kdcsvc` | Look for conditions flagged by the 2026 hardening. For example, 205 points to an insecure explicit KDC fallback, 208 to an AES-only configuration with an RC4-only client offer, and 209 to a target service missing AES keys under AES-only enforcement. Some events describe the earlier audit phase. |
 
-The `Available Keys` field shows the keys that the DC has. The ticket and session key fields show the encryption that Kerberos used. On Windows Server 2022 and earlier, the event can show a processed supported-types value that differs from the AD attribute. An empty set of `Kdcsvc` warnings can still occur if an application rejects an AES ticket after the KDC issues it. [Microsoft Learn event fields](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#event-log-fields-for-rc4-usage) · [Event 4769 reference](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4769) · [Microsoft Support audit events](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc)
+An AES session key can accompany an RC4-encrypted ticket. An `Available Keys` field can show RC4 when the issued ticket was AES. Also, the event's processed supported-types field can differ from the raw AD attribute, especially on Windows Server 2022 and earlier. Read the field that answers your question. Missing `Kdcsvc` warnings alone leave gaps, including applications that reject an AES ticket after the KDC issues it. [Microsoft Learn event fields](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#event-log-fields-for-rc4-usage) · [Event 4769 reference](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4769) · [Microsoft Support audit events](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc)
 
-### Tools for checks on a DC or client
+Event Viewer is fine for a single DC. `Get-WinEvent` with a log, time, and event ID filter is useful when you have no SIEM. Parse the named XML `EventData` fields so a change in field order or display language does not change your results. Microsoft's `Get-KerbEncryptionUsage.ps1` and `List-AccountKeys.ps1` summarize observed encryption and available keys from event logs. Windows Event Forwarding can centralize the two channels, and Sentinel or another SIEM can apply the same field comparisons. On a test client, use `klist` and a fresh service connection to check which ticket is present. Confirm the application actually used Kerberos, especially where NTLM fallback can leave a test looking successful. [Microsoft Kerberos-Crypto scripts](https://github.com/microsoft/Kerberos-Crypto) · [Microsoft AskDS on event collection](https://techcommunity.microsoft.com/blog/askds/so-you-think-you%E2%80%99re-ready-for-enforcing-aes-for-kerberos/4080124)
 
-- For one DC, open the logs in Event Viewer. You can also use `Get-WinEvent` with filters for log name, time, and event ID. Read the named XML `EventData` fields. These names let you read the same fields when the display language or field order changes.
-- Use Microsoft's `Get-KerbEncryptionUsage.ps1` to find the encryption types in event logs. Use `List-AccountKeys.ps1` to find the available keys reported in those logs.
-- Use Windows Event Forwarding to collect both logs in one location. Microsoft Sentinel or another security information and event management (SIEM) system can compare the same fields.
-- On a test client, open a new connection to the service. Use `klist` to check the ticket. Confirm that the application used Kerberos. NTLM fallback can let the connection succeed when Kerberos fails. [Microsoft Kerberos-Crypto scripts](https://github.com/microsoft/Kerberos-Crypto) · [Microsoft AskDS on event collection](https://techcommunity.microsoft.com/blog/askds/so-you-think-you%E2%80%99re-ready-for-enforcing-aes-for-kerberos/4080124)
+### A Splunk starting point
 
-### Splunk search
-
-The search uses XML Security events from DCs. It uses a Splunk Windows add-on that supplies `EventCode`. The example index is `wineventlog`. The `rex` commands read named fields from the XML.
-
-The results group successful events by requester, service, and encryption type. The results also show the DCs that issued the tickets and the client IP addresses.
-
-1. Set the index and source to the values for your Splunk data.
-2. If the source also contains events from other hosts, use a DC host lookup to limit the results to DCs.
-3. Run the search.
+This SPL assumes a DC-only XML Windows Security feed, a Splunk Windows add-on that exposes `EventCode`, and an index named `wineventlog`. Substitute your own index and source, and apply a DC host lookup if the input is shared. The `rex` extractions read the named XML fields directly so the search does not depend on your add-on's aliases for those fields. It groups successful events by requester, service, and encryption layer while preserving issuing DCs and client IPs for follow-up.
 
 ```spl
 index=wineventlog source="XmlWinEventLog:Security" EventCode IN (4768, 4769) earliest=-30d
@@ -139,213 +111,59 @@ index=wineventlog source="XmlWinEventLog:Security" EventCode IN (4768, 4769) ear
 | sort 0 - events
 ```
 
-#### Check the results
+Spot-check a raw 4769 whose ticket is `0x17` and whose session key is `0x12`. Both values should survive in separate columns. With an older event schema, some columns will say `unavailable`. If you collect rendered text instead of XML, use your environment's extracted fields. For a remediation backlog, focus the results on 4769 and the **ticket** column, resolve service SIDs to AD objects and SPN owners, and group by service and owner. Use the wider view to track TGTs, session keys, and pre-authentication. If your data includes pre-January 2025 event schemas, treat the 4768 ticket column as ambiguous and check the event version before counting RC4 TGTs. Search failures separately using Security status codes and System `Kdcsvc` events so failed requests cannot inflate counts of issued RC4 tickets. [Microsoft 4768 XML schema](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4768) · [Microsoft 4769 XML schema](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4769) · [Splunk Security Content analytic](https://research.splunk.com/endpoint/7d90f334-a482-11ec-908c-acde48001122/)
 
-1. Find a raw 4769 event with ticket type `0x17` and session key type `0x12`. Make sure that the result shows the two values in separate columns.
-2. If your source uses rendered text, use the fields from your source in place of the XML fields.
-3. To make a list of services that use RC4, filter for event 4769 and check the ticket type. Match each service SID to an AD object. Find the owner of each SPN. Group the results by service and owner.
-4. To check RC4 use in TGTs, session keys, or pre-authentication, use the applicable columns.
-5. To find failures, run a separate search for Security status codes and System `Kdcsvc` events. This keeps failed requests out of the count of issued tickets.
+## Why this matters for Kerberoasting
 
-Older event versions can show `unavailable` in some columns. [Microsoft 4768 XML schema](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4768) · [Microsoft 4769 XML schema](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4769) · [Splunk Security Content analytic](https://research.splunk.com/endpoint/7d90f334-a482-11ec-908c-acde48001122/)
+An authenticated domain principal can generally request a service ticket for a registered SPN. Part of that ticket is encrypted using the target service account's long-term key, so an attacker can take the ticket offline and try password guesses without creating a burst of bad-password attempts against the service account. RC4 uses an unsalted, uniterated password-derived key, which makes guessing faster. AES raises the cost. A weak service password can still be guessed. [Microsoft Security Blog on Kerberoasting](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/) · [Microsoft Learn RC4 guidance](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos)
 
-## Kerberoasting risk
+A routine RC4 ticket is a compatibility finding. For threat detection, look for an unfamiliar requester or host approaching a sensitive service, a burst of requests for many distinct SPNs, and fresh RC4 activity for a service with an established AES baseline. Correlate with identity and endpoint telemetry, and keep coverage for suspicious AES ticket requests. A service account with broad ACLs or administrative access deserves priority because a recovered credential inherits the account's access. Network segmentation can limit that access, though a requester who can get a ticket from a shared KDC may never need to connect to the protected service itself. [Microsoft Security Blog detection guidance](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/)
 
-An authenticated domain account can usually request a service ticket for a registered SPN. The KDC encrypts part of the ticket with the service account's long-term key. An attacker can use that part to test password guesses offline. The guesses do not cause failed password attempts against the account.
+## Put encryption configuration into the service account lifecycle
 
-The RC4 key uses a password hash without a salt or repeated hash calculations. This makes password guesses faster. AES increases the work necessary for each guess. A weak password can still let an attacker recover the credential. [Microsoft Security Blog on Kerberoasting](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/) · [Microsoft Learn RC4 guidance](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos)
+For supported workloads, use a group managed service account (gMSA), or evaluate a delegated managed service account (dMSA) where the Windows Server 2025 deployment and application support it. Restrict which hosts can retrieve a gMSA password. A managed password reduces credential-handling work and gives the account a strong, automatically managed secret. Validate its encryption settings and the application's support as part of provisioning. [Microsoft Learn service account types](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/understand-service-accounts) · [Microsoft gMSA management](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/group-managed-service-accounts/group-managed-service-accounts/getting-started-with-group-managed-service-accounts)
 
-These request patterns can indicate Kerberoasting.
+For a user-based service identity that IAM owns, I would stamp the validated encryption configuration in AD when provisioning or migrating the workload. For a typical AES-capable service, that means `msDS-SupportedEncryptionTypes=0x18` after verifying the keys, service configuration, and clients. Make the stamp part of your desired state and alert on drift. The value documents the support commitment, makes changes reviewable, and keeps the service from silently inheriting a weaker fallback if someone changes a DC registry value. Check other flags in the existing bitmask and their purpose before replacing it. Let the owning platform maintain attributes on self-managed computer or appliance objects. [Microsoft Learn remediation scenarios](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#options-to-handle-rc4-usage) · [Microsoft service account governance](https://learn.microsoft.com/en-us/entra/architecture/service-accounts-govern-on-premises)
 
-- A requester or client host that usually does not request tickets for the service.
-- Many requests for different SPNs in a short time.
-- RC4 requests for a service that usually uses AES.
-- An unusual pattern of AES requests.
+Record the owner, purpose, application environments, host allowlist, SPNs, privileges, secret location, and rotation and recovery procedures. Use distinct identities per workload and environment where practical. If the application needs a password, use a long, unique, randomly generated secret in an approved vault, restrict retrieval, and rehearse rotation across all nodes. Limit logon rights to the service's needs and keep it out of privileged groups. Remove obsolete SPNs and disable and retire accounts through an owner-approved lifecycle. Inventory `pwdLastSet` together with observed ticket and key telemetry so password age has context. [Microsoft service account governance](https://learn.microsoft.com/en-us/entra/architecture/service-accounts-govern-on-premises) · [Microsoft Security Blog](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/)
 
-Compare the requests with identity and endpoint logs. Give high priority to a service account with broad access control lists (ACLs) or administrator rights. A person who gets the credential can use the rights of that account.
+## Work from accounts and services up to the DCs
 
-Network segmentation can limit where the service account can connect. A requester that can contact a shared KDC can still get a ticket without a connection to the service. [Microsoft Security Blog detection guidance](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/)
+1. **Start with users and service accounts.** Baseline telemetry and map SPNs to the associated identities and owners. For users with genuinely missing AES keys, coordinate a password change and validate sign-in with a fresh TGT. For services, validate AES in the application, rotate credentials and update keytabs or vault entries where needed, then stamp the supported configuration and confirm fresh AES service tickets and successful transactions. Test scheduled jobs, service restarts, aliases, failover nodes, and delegation paths.
+2. **Move to member computers and appliances.** Pilot the Kerberos encryption policy on a representative OU for member servers and workstations. Verify the actual resultant policy and AD attributes. Supported Windows members can publish their own `msDS-SupportedEncryptionTypes` in response to local configuration, so manage them through policy and check current machine credentials and the secure channel. Put NAS, Linux, and other non-Windows members through their vendor-supported procedures. Validate Kerberos across both client and server roles. [Microsoft Learn on computer account behavior](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#the-processed-msds-supportedencryptiontypes-value-doesnt-include-the-aes-sha1-bits)
+3. **Verify shared authentication paths.** Check `krbtgt`, DC and RODC health, replication, cross-domain and external trust referrals, service delegation, hybrid sign-in, and recovery workflows. Test applications from multiple AD sites with fresh tickets. Tie each remaining RC4 observation to an owner and a disposition. Include a batch cycle or recovery exercise where the workload depends on one. [Microsoft rollout guide](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/how-to-manage-rc4-hardening-%E2%80%93-definitive-guide/4515923) · [Microsoft trust troubleshooting](https://learn.microsoft.com/en-us/troubleshoot/windows-server/windows-security/unsupported-etype-error-accessing-trusted-domain)
+4. **Enforce at the DCs last.** Keep DC security updates current throughout the project. Once the dependencies are gone or moved out of the domain, apply a tested DC GPO for **Network security: Configure encryption types allowed for Kerberos** that permits the required AES types and excludes RC4. The setting is under **Computer Configuration → Windows Settings → Security Settings → Local Policies → Security Options**. Reconcile stale `DefaultDomainSupportedEncTypes` overrides too. Use an AD-aware pilot, then verify resultant policy and ticket behavior on every writable DC and RODC. During staged rollout, record which DC serviced each test. A client landing on a DC with a different policy can otherwise make breakage look intermittent. [Microsoft Learn on limiting or disabling RC4](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#limit-or-disable-rc4-usage) · [Windows Server security baseline discussion](https://www.microsoft.com/en-us/windows-server/blog/2025/12/03/beyond-rc4-for-windows-authentication/)
 
-## Service account configuration and management
+For the final rollout, establish a recovery plan for the specific GPO change and confirm you have working administrative access. Look for new Kerberos failures and unexpected NTLM use during the change window. The completion test is successful AES-backed workflows and effective RC4 exclusion across the DC fleet, with no successful RC4 events over a representative workload cycle. An AES fallback registry value alone establishes the default for inheriting accounts. A policy that excludes RC4 establishes what the KDC can use even when an account advertises it.
 
-1. If the workload supports it, use a group managed service account (gMSA). For supported Windows Server 2025 workloads, also check whether you can use a delegated managed service account (dMSA).
-2. Limit the hosts that can get the password for a gMSA.
-3. Check the account encryption settings when you create the account.
-4. Test the service with those settings.
+### Treat the NAS as an authentication endpoint
 
-A managed service account gives the workload a strong password that Windows manages automatically. [Microsoft Learn service account types](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/understand-service-accounts) · [Microsoft gMSA management](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/manage/group-managed-service-accounts/group-managed-service-accounts/getting-started-with-group-managed-service-accounts)
+**NetApp ONTAP.** Inventory each SMB server and storage virtual machine (SVM), including disaster recovery destinations. NetApp documents that AES is enabled by default starting in ONTAP 9.13.1. ONTAP 9.12.1 and later expose `-advertised-enc-types`, while older versions use `-is-aes-encryption-enabled`. The vendor documents a machine account password change when the SVM's AES setting is modified, so plan for the AD permissions and change window. Where SnapMirror does not preserve identity, check the destination settings separately. Confirm both a fresh `cifs` service ticket and authenticated access over the names clients actually use. [NetApp ONTAP SMB Kerberos documentation](https://docs.netapp.com/us-en/ontap/smb-admin/enable-disable-aes-encryption-kerberos-task.html)
 
-### Set the encryption types on the service account
+**Dell PowerScale / Isilon OneFS.** Map AD providers and access zones to the computer identities and SPNs that own your SmartConnect names and SMB aliases. Include NFS Kerberos principals and keytabs if you use them. Confirm AES support and the procedure to refresh credentials for your exact OneFS release with Dell. Test the actual access zones, names, clients, and failover paths against a fresh ticket. The fact that a different NAS reports AES support says little about this cluster's software version, key material, or local configuration. [Dell OneFS SPN guidance](https://www.dell.com/support/kbdoc/en-us/000026636/onefs-service-principal-names-for-kerberos-authentication?lang=en) · [Dell OneFS Kerberos protocol guidance](https://www.dell.com/en-us/infohub/articles/dell-powerscale-integrating-onefs-with-kerberos-environment-for-protocols)
 
-For a user-based service identity that identity and access management (IAM) controls, set the AD encryption attribute when you create or migrate the identity.
+## Keep the exceptions small and temporary
 
-1. Make sure that the account has AES keys.
-2. Check the encryption types that the service and its clients support.
-3. Check what the other bits in the current value do.
-4. For a typical service that supports AES, set `msDS-SupportedEncryptionTypes` to `0x18` (decimal 24).
-5. Record the expected value in the account configuration that IAM manages.
-6. Set an alert for a change from the expected value.
+The narrowest continuity option is usually a dedicated service identity with a documented, per-account exception. Keep the domain fallback AES-only, and confirm that the serving KDC, client, and target can use the exception. Microsoft's KB describes `0x24` for an affected service that requires an RC4 ticket and can use an AES session key. The Microsoft infrastructure team describes `0x1C` for accounts that support AES and RC4 and require the latter for some clients. Those values represent different capabilities. Validate both ticket and session encryption against the real client before approving either. A DC-wide RC4 fallback reaches accounts that inherit it throughout the domain and widens exposure to CVE-2026-20833. [Microsoft Support KB5073381](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc) · [Microsoft rollout guide](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/how-to-manage-rc4-hardening-%E2%80%93-definitive-guide/4515923)
 
-An explicit AD value records which encryption types the service supports. It also prevents the account from taking a weaker default after a DC registry change. Windows and some appliances manage this attribute on their own computer accounts. Use the policy or vendor procedure for those accounts. [Microsoft Learn remediation scenarios](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#options-to-handle-rc4-usage) · [Microsoft service account governance](https://learn.microsoft.com/en-us/entra/architecture/service-accounts-govern-on-premises)
+For an immovable workload, put the legacy service and its clients behind tightly scoped network controls, expose only required flows, and manage it from a restricted admin path. Where the application supports it, a gateway can provide a modern client-facing path with dedicated identities for the isolated backend. For a long-lived dependency requiring a legacy KDC or a broad fallback, consider a separate AD forest with no trust to production and dedicated administration. A separate domain in the same forest shares the forest's security boundary. A subnet or an OU can help limit access and policy scope, but neither keeps a production-domain principal from requesting a ticket through the same production KDC. [Microsoft AD DS forest design models](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/plan/forest-design-models) · [Microsoft Security Blog on Kerberoasting](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/)
 
-### Records and access for each service account
+Use a long random secret, rotate it as the platform permits, remove unnecessary privileges and delegation, and keep production administrator credentials away from the legacy path. Alert on RC4 tickets outside expected requesters and sources, unexpected encryption attribute changes, and use of the service account on other hosts. Give every exception an owner, an expiration or review date, and a funded exit path. A restored file share or a working batch job is the continuity result. The residual risk remains as long as the KDC can issue an RC4 ticket for the identity.
 
-1. Record the owner, purpose, SPNs, privileges, permitted hosts, application environments, and location of the secret.
-2. Record the password change and recovery procedures.
-3. Where possible, use a different identity for each workload and environment.
-4. If the service needs a password, use a long, unique password from a random password generator.
-5. Store the password in an approved vault.
-6. Limit who can get the password.
-7. Test password changes across all nodes.
-8. Give the account only the logon rights it needs.
-9. Keep the account out of administrator groups.
-10. Remove SPNs that no service uses.
-11. Get the owner's approval before you disable or remove an account.
-12. Compare `pwdLastSet` with the available keys and the encryption types in the events.
+## What admins reported on Reddit
 
-[Microsoft service account governance](https://learn.microsoft.com/en-us/entra/architecture/service-accounts-govern-on-premises) · [Microsoft Security Blog](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/)
+These are field reports I would use to decide what to test in my own environment.
 
-## Remove RC4 from the domain
-
-Install DC security updates throughout the work. Apply the policy that blocks RC4 on DCs after the services, computers, and shared authentication paths can use AES.
-
-### 1. Users and service accounts
-
-1. Record which accounts and services use RC4.
-2. Match SPNs to AD objects and service owners.
-3. If a user account has no AES keys, arrange a password change.
-4. Test the user sign-in with a fresh TGT.
-5. Test AES support in each service.
-6. If a service needs new keys, change its password.
-7. Update the keytabs or vault entries for that service.
-8. Set the encryption types that you tested.
-9. Get a fresh AES service ticket.
-10. Make sure that the application completes a transaction with that ticket.
-11. Test scheduled jobs, service restarts, aliases, failover nodes, and delegation.
-
-### 2. Member computers and appliances
-
-1. Test a Kerberos policy in an organizational unit (OU) with representative Windows servers and workstations.
-2. Check the effective policy on those computers.
-3. Check the account attributes in AD.
-4. Check the machine account credentials.
-5. Check the secure channel to the domain.
-6. For network-attached storage (NAS), Linux, or other non-Windows members, use the vendor procedure for the device.
-7. Test Kerberos when the computer is a client.
-8. Test Kerberos when the computer is a server.
-
-Supported Windows computers can write `msDS-SupportedEncryptionTypes` to AD from their own policy. [Microsoft Learn on computer account behavior](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#the-processed-msds-supportedencryptiontypes-value-doesnt-include-the-aes-sha1-bits)
-
-#### NetApp ONTAP
-
-1. List the Server Message Block (SMB) servers and storage virtual machines (SVMs). Include disaster recovery destinations.
-2. Check the ONTAP version and current encryption settings.
-3. Make sure that you have the AD permissions for the change.
-4. Schedule the change to the SVM.
-5. If SnapMirror does not preserve the identity, check the settings on the destination.
-6. Get a fresh `cifs` service ticket.
-7. Test SMB access with the names that clients use.
-
-NetApp enables AES by default starting with ONTAP 9.13.1. ONTAP 9.12.1 and later use `-advertised-enc-types`. Earlier versions use `-is-aes-encryption-enabled`. The SVM changes its machine account password when you change its AES setting. [NetApp ONTAP SMB Kerberos documentation](https://docs.netapp.com/us-en/ontap/smb-admin/enable-disable-aes-encryption-kerberos-task.html)
-
-#### Dell PowerScale / Isilon OneFS
-
-1. List the AD providers and access zones.
-2. Find the computer accounts and SPNs for the SmartConnect names and SMB aliases.
-3. If you use Network File System (NFS) with Kerberos, list its principals and keytabs.
-4. Check AES support for your OneFS version with Dell.
-5. Use the Dell procedure to update the credentials.
-6. Get a fresh service ticket.
-7. Test the access zones, names, client types, and failover paths that you use.
-
-Check the software version, keys, and configuration on each cluster. [Dell OneFS SPN guidance](https://www.dell.com/support/kbdoc/en-us/000026636/onefs-service-principal-names-for-kerberos-authentication?lang=en) · [Dell OneFS Kerberos protocol guidance](https://www.dell.com/en-us/infohub/articles/dell-powerscale-integrating-onefs-with-kerberos-environment-for-protocols)
-
-### 3. Shared authentication paths
-
-1. Check `krbtgt`, DC health, and replication. Include RODCs.
-2. Test referrals across domains and external trusts.
-3. Test service delegation.
-4. Test hybrid sign-in and recovery procedures.
-5. Test applications from different AD sites with fresh tickets.
-6. Assign an owner to each remaining use of RC4.
-7. Record how the owner will remove or isolate that use of RC4.
-8. If the workload depends on a batch cycle or recovery exercise, include it in the test.
-
-[Microsoft rollout guide](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/how-to-manage-rc4-hardening-%E2%80%93-definitive-guide/4515923) · [Microsoft trust troubleshooting](https://learn.microsoft.com/en-us/troubleshoot/windows-server/windows-security/unsupported-etype-error-accessing-trusted-domain)
-
-### 4. Domain controllers
-
-After you remove or isolate the remaining RC4 dependencies, apply the Kerberos policy to the DCs.
-
-1. Prepare a recovery plan for the Group Policy Object (GPO) change.
-2. Make sure that administrator access works.
-3. In the DC GPO, open **Computer Configuration → Windows Settings → Security Settings → Local Policies → Security Options**.
-4. Open **Network security: Configure encryption types allowed for Kerberos**.
-5. Select the required AES types.
-6. Clear the RC4 option.
-7. Check for explicit `DefaultDomainSupportedEncTypes` settings on the DCs.
-8. Remove or correct settings that permit RC4.
-9. Test the policy on a small group of DCs.
-10. Record which DC handles each test.
-11. Apply the tested policy to the other DCs in stages.
-12. Check the effective policy on all writable DCs and RODCs.
-13. Test production workflows with fresh AES tickets.
-14. Check for new Kerberos failures during the change.
-15. Check for unexpected NTLM use.
-16. Make sure that no successful RC4 events occur during a full workload cycle.
-
-The KDC default controls the types for accounts that use the default. The DC policy controls which types the KDC can use, including for accounts with explicit settings. DCs with different policies can give different results for the same test. [Microsoft Learn on limiting or disabling RC4](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos#limit-or-disable-rc4-usage) · [Windows Server security baseline discussion](https://www.microsoft.com/en-us/windows-server/blog/2025/12/03/beyond-rc4-for-windows-authentication/)
-
-## Keep services that still require RC4 isolated
-
-A dedicated service account can keep a service available with an account exception. The KDC, client, and service must all support the exception. The KDC default can still permit only AES for the other accounts.
-
-| Account value | What it permits |
-| --- | --- |
-| `0x24` | RC4 service tickets with AES session keys. Microsoft gives this option for affected services that can use AES session keys. |
-| `0x1C` | RC4, AES128, and AES256. Microsoft gives this option for services that need RC4 for some clients. |
-
-An RC4 default on the DCs permits RC4 for accounts that use that default. This increases exposure to CVE-2026-20833. [Microsoft Support KB5073381](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc) · [Microsoft rollout guide](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/how-to-manage-rc4-hardening-%E2%80%93-definitive-guide/4515923)
-
-1. Test the ticket encryption type with the actual client.
-2. Test the session key encryption type with the actual client.
-3. Give each exception an owner and a review or expiration date.
-4. Record the plan and funding to replace the dependency.
-
-### Network and AD isolation
-
-1. Isolate the legacy service and the clients that need it.
-2. Permit only the network connections that the service requires.
-3. Use a restricted administrator access path.
-4. If the application supports a gateway, use a modern connection for clients.
-5. Use separate service identities for the isolated backend.
-
-A service that needs a legacy KDC or a broad RC4 default can use a separate AD forest with no trust to production. That forest needs separate administration. A domain in the production forest shares its security boundary. Subnets and OUs can limit access and policy scope. Production accounts that can reach the same KDC can still request tickets. [Microsoft AD DS forest design models](https://learn.microsoft.com/en-us/windows-server/identity/ad-ds/plan/forest-design-models) · [Microsoft Security Blog on Kerberoasting](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/)
-
-### Account protections and monitoring
-
-1. Use a long password from a random password generator.
-2. Change the password as often as the platform permits.
-3. Remove unnecessary privileges and delegation.
-4. Keep production administrator credentials out of the isolated environment.
-5. Set an alert for RC4 tickets from unexpected requesters or client hosts.
-6. Set an alert for unexpected changes to the encryption attribute.
-7. Set an alert for use of the service account on other hosts.
-
-A successful file share connection or batch job shows that the service is available. The credential remains at risk while the KDC can issue an RC4 ticket for that account.
-
-## Reports from Reddit
-
-- One administrator reported a failure with the AWS Private CA connector and AES. The connector needed the same uppercase and lowercase letters as the account name in AD. The July discussion also included organizations that resolved their problems in April. [r/activedirectory July rollout thread](https://www.reddit.com/r/activedirectory/comments/1uz3bvg/rc4_change_anyone_get_stung/)
-- One team found RC4 settings in application configuration files, including files for SAP BusinessObjects. Kerberos library settings and double-hop connections are possible sources of RC4 use. [r/activedirectory April rollout thread](https://www.reddit.com/r/activedirectory/comments/1rd1gq2/kerberos_encryption_changes_coming_in_april_aes/)
-- Several administrators saw AES keys in their inventory and RC4 tickets in event 4769. Some saw RC4 tickets without any new System events. An SPN inventory can include user accounts, computer accounts, and managed service accounts. The service data in the ticket events helps identify these accounts. [RC4 with AES keys present](https://www.reddit.com/r/activedirectory/comments/1qchr51/rc4_vs_aes_in_kerberos_listaccountkeysps1_shows/) · [Missing System audit events](https://www.reddit.com/r/sysadmin/comments/1qwh1d4/kerberos_event_ids_201209_not_appearing_in_system/) · [SPN inventory discussion](https://www.reddit.com/r/activedirectory/comments/1rwgqt2/how_to_avoid_impact_of_kerberos_aes_hardening/)
-- Microsoft Entra Seamless SSO uses the `AZUREADSSOACC$` account. If this account uses RC4, follow the Microsoft key rollover procedure before you change the account to AES. This sequence prevents interruption to Seamless SSO. [r/sysadmin remediation order discussion](https://www.reddit.com/r/sysadmin/comments/1w8utmu/rc4_remediation_which_order/) · [Microsoft Entra Seamless SSO encryption guidance](https://learn.microsoft.com/en-us/entra/identity/hybrid/connect/how-to-connect-sso-how-it-works)
+- One admin traced an AWS Private CA connector failure with AES to the case of the AD account name configured in the connector. That is a reason to check principal spelling and case with the vendor when a fresh AES ticket is issued and the integration still fails. The same July thread also reports environments that had already dealt with the impact in April. [r/activedirectory July rollout thread](https://www.reddit.com/r/activedirectory/comments/1uz3bvg/rc4_change_anyone_get_stung/)
+- One team traced RC4 to application configuration files, including a SAP BusinessObjects deployment. Check the Kerberos library settings on real application servers and exercise double-hop paths when your workload uses them. [r/activedirectory April rollout thread](https://www.reddit.com/r/activedirectory/comments/1rd1gq2/kerberos_encryption_changes_coming_in_april_aes/)
+- Several admins saw AES keys in inventory and RC4 tickets in event 4769, or saw RC4 there without the new System events. The two findings can coexist. In an SPN inventory, include computer and managed service account objects as well as user objects. Then map the actual tickets back to that inventory. [RC4 with AES keys present](https://www.reddit.com/r/activedirectory/comments/1qchr51/rc4_vs_aes_in_kerberos_listaccountkeysps1_shows/) · [Missing System audit events](https://www.reddit.com/r/sysadmin/comments/1qwh1d4/kerberos_event_ids_201209_not_appearing_in_system/) · [SPN inventory discussion](https://www.reddit.com/r/activedirectory/comments/1rwgqt2/how_to_avoid_impact_of_kerberos_aes_hardening/)
+- If you find the Microsoft Entra Seamless SSO account `AZUREADSSOACC$`, follow the product runbook. Microsoft says to roll over its Kerberos decryption key before changing the account to AES if it currently uses RC4, to avoid breaking Seamless SSO. [r/sysadmin remediation order discussion](https://www.reddit.com/r/sysadmin/comments/1w8utmu/rc4_remediation_which_order/) · [Microsoft Entra Seamless SSO encryption guidance](https://learn.microsoft.com/en-us/entra/identity/hybrid/connect/how-to-connect-sso-how-it-works)
 
 ## Further reading
 
 **Microsoft Learn, Support, and Security Response Center**
 
-- [Detect and remediate RC4 usage in Kerberos](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos)
+- [Detect and remediate RC4 usage in Kerberos](https://learn.microsoft.com/en-us/windows-server/security/kerberos/detect-remediate-rc4-kerberos) · [What's new in Windows Server 2025](https://learn.microsoft.com/en-us/windows-server/get-started/whats-new-windows-server-2025)
 - [KB5073381 rollout phases, audit events, and exception behavior](https://support.microsoft.com/en-us/topic/how-to-manage-kerberos-kdc-usage-of-rc4-for-service-account-ticket-issuance-changes-related-to-cve-2026-20833-1ebcda33-720a-4da8-93c1-b0496e1910dc) · [CVE-2026-20833](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-20833) · [Windows release health announcements](https://learn.microsoft.com/en-us/windows/release-health/windows-message-center)
 - [KB5021131 on the November 2022 Kerberos changes](https://support.microsoft.com/en-us/topic/kb5021131-how-to-manage-the-kerberos-protocol-changes-related-to-cve-2022-37966-fd837ac3-cdec-4e76-a6ec-86e67501407d) · [Kerberos and KDC registry settings](https://learn.microsoft.com/en-us/troubleshoot/windows-server/windows-security/kerberos-protocol-registry-kdc-configuration-keys) · [Kerberos encryption types policy](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/security-policy-settings/network-security-configure-encryption-types-allowed-for-kerberos)
 - [Event 4768](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4768) · [Event 4769](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-4769) · [Audit Kerberos Service Ticket Operations](https://learn.microsoft.com/windows/security/threat-protection/auditing/audit-kerberos-service-ticket-operations)
@@ -357,7 +175,7 @@ A successful file share connection or batch job shows that the service is availa
 
 - [Windows Server Blog on moving beyond RC4](https://www.microsoft.com/en-us/windows-server/blog/2025/12/03/beyond-rc4-for-windows-authentication/) · [Microsoft Security Blog on mitigating Kerberoasting](https://www.microsoft.com/en-us/security/blog/2024/10/11/microsofts-guidance-to-help-mitigate-kerberoasting/)
 - [What changed with the January update](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/what-changed-in-rc4-with-the-january-2026-windows-update-and-why-it-is-important/4504732) · [How to manage RC4 hardening](https://techcommunity.microsoft.com/blog/CoreInfrastructureandSecurityBlog/how-to-manage-rc4-hardening-%E2%80%93-definitive-guide/4515923) · [Decrypting the selection of supported Kerberos encryption types](https://techcommunity.microsoft.com/blog/coreinfrastructureandsecurityblog/decrypting-the-selection-of-supported-kerberos-encryption-types/1628797)
-- [AskDS on getting ready to enforce AES](https://techcommunity.microsoft.com/blog/askds/so-you-think-you%E2%80%99re-ready-for-enforcing-aes-for-kerberos/4080124) · [Microsoft Kerberos-Crypto PowerShell tools](https://github.com/microsoft/Kerberos-Crypto)
+- [Active Directory Hardening Series on enforcing AES](https://techcommunity.microsoft.com/blog/coreinfrastructureandsecurityblog/active-directory-hardening-series---part-4-%E2%80%93-enforcing-aes-for-kerberos/4114965/) · [AskDS on getting ready to enforce AES](https://techcommunity.microsoft.com/blog/askds/so-you-think-you%E2%80%99re-ready-for-enforcing-aes-for-kerberos/4080124) · [Microsoft Kerberos-Crypto PowerShell tools](https://github.com/microsoft/Kerberos-Crypto)
 
 **Vendor documentation and community reading**
 
